@@ -1,0 +1,9 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; background: #111818; color: #eaf2e9; }
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+.shell, .reference-nav { width: min(74rem, calc(100% - 2rem)); margin-inline: auto; }
+.reference-nav, .commercial-breadcrumbs { display: flex; flex-wrap: wrap; align-items: baseline; gap: .6rem 1rem; }
+.reference-nav { padding-block: 1rem; }
+.reference-nav a, .commercial-breadcrumbs a { color: #eaf2e9; }
+.reference-nav a[aria-current="page"] { color: #caff63; }
+a:focus-visible { outline: 2px solid #caff63; outline-offset: 4px; }
