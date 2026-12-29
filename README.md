@@ -2,6 +2,8 @@
 
 Content Desk is a working publishing workflow for bilingual instructions and announcements. An editor prepares a page and opens a protected preview. A reviewer confirms the exact revision. A publisher releases it to the public site or restores a previously published version. The browser shows the result only after the server confirms the change.
 
+[Open the live English case and demo](https://work.matiushkin.com/en/projects/content-desk) · [Polski: opis i działająca aplikacja](https://work.matiushkin.com/projects/content-desk)
+
 ## Try the workflow
 
 1. Create a demo workspace and open the one-time access panel. Use the three generated keys to log in as editor, reviewer and publisher in separate browser contexts.
