@@ -177,6 +177,8 @@ test('editor creates a structured child page and visitors navigate to it after a
   test.setTimeout(60_000);
   const {id, keys} = await newWorkspace(page);
   const editor = await rolePage(browser, baseURL!, id, keys.editor, 'editor');
+  await editor.getByLabel('Title', {exact: true}).fill('Unpublished parent title');
+  await clickSaved(editor, 'Save draft');
   await editor.getByRole('button', {name: 'New page', exact: true}).click();
   await editor.getByLabel('Page slug').fill('intake-checklist');
   const parent = editor.getByLabel('Parent page');
@@ -203,12 +205,17 @@ test('editor creates a structured child page and visitors navigate to it after a
 
   const reviewer = await rolePage(browser, baseURL!, id, keys.reviewer, 'reviewer');
   await reviewer.getByRole('button', {name: /Intake checklist/}).click();
+  await reviewer.getByText('Compare revisions', {exact: true}).click();
+  const parentDifference = reviewer.locator('.cd-change').filter({has: reviewer.getByRole('heading', {name: 'Parent page'})});
+  await expect(parentDifference).toContainText('Safe CSV imports · /safe-csv-import');
+  await expect(parentDifference).not.toContainText('Unpublished parent title');
   await clickSaved(reviewer, 'Approve revision', true);
   const publisher = await rolePage(browser, baseURL!, id, keys.publisher, 'publisher');
   publisher.on('dialog', dialog => dialog.accept());
   await publisher.getByRole('button', {name: /Intake checklist/}).click();
   await clickSaved(publisher, 'Publish approved revision');
   await page.goto(contentDeskPublicPath(id, 'en', 'safe-csv-import'));
+  await expect(page.getByRole('navigation').getByRole('link', {name: 'Safe CSV imports'})).toBeVisible();
   const child = page.getByRole('navigation').getByRole('link', {name: 'Intake checklist'});
   await child.focus();
   await page.keyboard.press('Enter');
@@ -297,6 +304,63 @@ test('a dirty editor can cancel local site navigation and a refresh that changes
   await editor.context().close();
 });
 
+test('review compares the exact saved revision with the public version in both languages', async ({page, browser, baseURL}, testInfo) => {
+  const {id, keys} = await newWorkspace(page);
+  const editor = await rolePage(browser, baseURL!, id, keys.editor, 'editor');
+  const reviewer = await rolePage(browser, baseURL!, id, keys.reviewer, 'reviewer');
+  await editor.getByLabel('Title', {exact: true}).fill('CSV intake checklist');
+  await editor.locator('.cd-editor').getByLabel('Alternative text').fill('Four checkpoints for the import checklist');
+  await editor.getByLabel('Navigation order').fill('2');
+  await editor.getByLabel('Block type').selectOption('link');
+  await editor.getByRole('button', {name: 'Add block', exact: true}).click();
+  await editor.getByLabel('Link URL').fill('https://example.invalid/import-check');
+  await editor.getByLabel('Text', {exact: true}).last().fill('Import checklist reference');
+  await editor.getByLabel('Page content language').selectOption('pl');
+  await editor.getByLabel('Title', {exact: true}).fill('Lista kontroli importu CSV');
+  await clickSaved(editor, 'Save draft');
+  await clickSaved(editor, 'Submit for review');
+  await refresh(reviewer);
+  const disclosure = reviewer.getByText('Compare revisions', {exact: true});
+  await expect(disclosure).toBeVisible();
+  await disclosure.focus();
+  await reviewer.keyboard.press('Enter');
+  const comparison = reviewer.locator('.cd-comparison');
+  const review = comparison.getByRole('heading', {name: 'Current r3'});
+  await expect(review).toBeVisible();
+  await expect(comparison.getByRole('heading', {name: 'Public r1'})).toBeVisible();
+  for (const value of ['Safe CSV imports', 'CSV intake checklist', 'Bezpieczny import CSV', 'Lista kontroli importu CSV',
+    'Navigation order', 'Four checkpoints for the import checklist', 'Import checklist reference', 'https://example.invalid/import-check']) {
+    await expect(comparison.getByText(value, {exact: true})).toBeVisible();
+  }
+  await expect(comparison.getByText('Protect the source', {exact: true})).toHaveCount(0);
+  await expect(comparison.locator('img')).toHaveCount(2);
+  const visible = await page.request.get(contentDeskPublicPath(id, 'en', 'safe-csv-import'));
+  expect(await visible.text()).not.toContain('CSV intake checklist');
+  async function captureComparison(locale: string) {
+    await reviewer.setViewportSize({width: 1440, height: 1600});
+    await reviewer.evaluate(() => window.scrollTo(0, 0));
+    await comparison.locator('summary').evaluate(node => node.blur());
+    const box = await comparison.boundingBox();
+    const englishSummary = await comparison.locator('section').last().locator('.cd-change').nth(1).boundingBox();
+    if (!box || !englishSummary) throw new Error('Comparison screenshot is missing its English summary');
+    await reviewer.screenshot({
+      path: testInfo.outputPath(`comparison-${locale}.png`),
+      clip: {...box, height: englishSummary.y + englishSummary.height - box.y + 3},
+    });
+  }
+  await captureComparison('en');
+  await reviewer.setViewportSize({width: 320, height: 800});
+  expect(await reviewer.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await reviewer.goto('/content-desk');
+  const polishCompare = reviewer.getByText('Porównaj wersje', {exact: true});
+  await expect(polishCompare).toBeVisible();
+  await polishCompare.click();
+  await expect(comparison.getByRole('heading', {name: 'Publiczna r1'})).toBeVisible();
+  await captureComparison('pl');
+  await editor.context().close();
+  await reviewer.context().close();
+});
+
 test('case links, contact context and workspace reflow work in both languages', async ({page}) => {
   await isolate(page);
   for (const [locale, prefix] of [['pl', ''], ['en', '/en']] as const) {
@@ -307,6 +371,11 @@ test('case links, contact context and workspace reflow work in both languages', 
       .toHaveAttribute('href', 'https://github.com/Hadezu/content-desk-demo');
     await expect(page.getByRole('link', {name: locale === 'en' ? 'Discuss your publishing workflow' : 'Opisz swój proces publikacji'}).first())
       .toHaveAttribute('href', 'https://work.matiushkin.com' + prefix + '/contact?service=internal-applications&example=projects%2Fcontent-desk');
+    const evidence = page.locator('.cd-case-evidence img');
+    await expect(evidence).toHaveAttribute('src', `/cases/content-desk/review-${locale}.png`);
+    await expect(evidence).toHaveAttribute('alt', /\S/);
+    await evidence.scrollIntoViewIfNeeded();
+    await expect.poll(() => evidence.evaluate(image => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
     for (const width of [320, 390, 1440]) {
       await page.setViewportSize({width, height: 900});
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);

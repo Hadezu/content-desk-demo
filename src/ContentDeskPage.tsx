@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { inquiryHref } from './BuyerJourney';
 import { localizedPath, useLocale } from './locale';
+import ContentDeskComparison from './ContentDeskComparison';
 import { ContentDeskEditor, deskHead, emptyDeskPage, forgetDeskDraft } from './ContentDeskEditor';
 import { deskCopy, contentDeskPath, contentDeskProjectPath, type DeskCopy } from './content-desk-copy';
 import { DeskRequestError, deskRequest, readDemoPng } from './content-desk-client';
@@ -56,6 +57,12 @@ export function ContentDeskProjectPage() {
         <a className="cd-button" href="https://github.com/Hadezu/content-desk-demo">{c.source} ↗</a>
       </div>
     </header>
+    <figure className="cd-case-evidence">
+      <a href={`/cases/content-desk/review-${locale}.png`} target="_blank" rel="noopener">
+        <img src={`/cases/content-desk/review-${locale}.png`} width={826} height={814} loading="lazy" decoding="async" alt={c.reviewAlt}/>
+      </a>
+      <figcaption>{c.reviewCaption}</figcaption>
+    </figure>
     <section className="cd-panel cd-journey">
       <h2>{c.walk}</h2><ol>{c.steps.map(([title, detail]) => <li key={title}><h3>{title}</h3><p>{detail}</p></li>)}</ol>
     </section>
@@ -405,6 +412,7 @@ export default function ContentDeskPage() {
                 <a className="cd-button" href={contentDeskPreviewPath(workspace.id, current.id, revision.revision, locale)} target="_blank" rel="noopener">{c.preview} ↗</a>
                 {publication && <a className="cd-button" href={contentDeskPublicPath(workspace.id, locale, publication.content.slug)} target="_blank" rel="noopener">{c.public} ↗</a>}
               </div>
+              <ContentDeskComparison key={current.id} c={c} locale={locale} workspace={workspace} revision={revision} publication={publication}/>
               {current.reviewNote && <div className="cd-note"><strong>{c.reviewNote}</strong><p>{current.reviewNote}</p></div>}
               <WorkflowActions key={current.id + '/' + current.currentRevision + '/' + current.status}
                 c={c} current={current} role={session.role} locked={commandLocked || dirty} onCommand={command => void submit(command)}/>
