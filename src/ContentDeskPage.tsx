@@ -3,10 +3,11 @@ import { Link, useLocation } from 'react-router-dom';
 import { inquiryHref } from './BuyerJourney';
 import { localizedPath, useLocale } from './locale';
 import ContentDeskComparison from './ContentDeskComparison';
-import { ContentDeskEditor, deskHead, emptyDeskPage, forgetDeskDraft } from './ContentDeskEditor';
+import { ContentDeskEditor, deskHead, emptyDeskPage, type DeskEditorDraftState } from './ContentDeskEditor';
 import { deskCopy, contentDeskPath, contentDeskProjectPath, type DeskCopy } from './content-desk-copy';
 import { DeskRequestError, deskRequest, readDemoPng } from './content-desk-client';
 import { guardDeskNavigation } from './content-desk-navigation';
+import { discardDeskDraft, discardWorkspaceDeskDrafts, hasDeskDraftInMemory, readDeskDraft, type DeskDraftScope } from './content-desk-drafts';
 import {
   CONTENT_DESK_API as api, CONTENT_DESK_LIMITS as limits, CONTENT_DESK_ROLES as roles,
   contentDeskMediaPath, contentDeskPreviewPath, contentDeskPublicPath, contentDeskWorkspacePath,
@@ -181,7 +182,7 @@ export default function ContentDeskPage() {
   const [session, setSession] = useState<ContentDeskSession>();
   const [created, setCreated] = useState<ContentDeskCreated>();
   const [selected, setSelected] = useState('');
-  const [dirty, setDirty] = useState(false);
+  const [draftState, setDraftState] = useState<DeskEditorDraftState>();
   const [initial, setInitial] = useState(true);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Status>();
@@ -191,7 +192,20 @@ export default function ContentDeskPage() {
   const workspace = session?.workspace;
   const current = workspace?.documents.find(item => item.id === selected);
   const revision = current && deskHead(current);
-  const draftKey = workspace ? workspace.id + '/' + selected + '/' + (revision?.revision ?? 0) : '';
+  const editorWorkspace = session?.role === 'editor' ? workspace : undefined;
+  const scopeFor = (documentId: string, revision: number): DeskDraftScope | undefined =>
+    editorWorkspace && {workspaceId: editorWorkspace.id, expiresAt: editorWorkspace.expiresAt, documentId, revision};
+  const scope = selected ? scopeFor(selected, revision?.revision ?? 0) : undefined;
+  const draftKey = scope ? scope.workspaceId + '/' + scope.documentId + '/' + scope.revision : '';
+  const phase = draftState?.key === draftKey ? draftState.phase : 'clean';
+  const dirty = phase === 'stored' || phase === 'unprotected';
+  const hasDraft = (documentId: string, revision: number) => {
+    const candidate = scopeFor(documentId, revision);
+    const kind = candidate && readDeskDraft(candidate).kind;
+    return kind === 'matching' || kind === 'stale';
+  };
+  const hasNewDraft = hasDraft('new', 0);
+  const hasMemoryDraft = editorWorkspace && hasDeskDraftInMemory(editorWorkspace.id);
   const publication = current && current.publishedRevision !== null ? deskHead(current, current.publishedRevision) : undefined;
   const endpoint = workspace ? contentDeskWorkspacePath(workspace.id) : '';
   const locked = initial || busy || Boolean(retry);
@@ -227,8 +241,8 @@ export default function ContentDeskPage() {
   }, []);
 
   useEffect(() => {
-    if (dirty || retry || busy) return guardDeskNavigation(c.leaveWorkspace);
-  }, [dirty, retry, busy, locationKey, c.leaveWorkspace]);
+    if (dirty || hasMemoryDraft || retry || busy) return guardDeskNavigation(c.leaveWorkspace);
+  }, [dirty, hasMemoryDraft, retry, busy, locationKey, c.leaveWorkspace]);
 
   useEffect(() => {
     if (workspace && session?.role === 'editor' && selected) editorSelections.set(workspace.id, selected);
@@ -259,14 +273,18 @@ export default function ContentDeskPage() {
   function login(workspaceId: string, key: string) {
     void act(async () => {
       const result = await deskRequest<ContentDeskSession>(api + '/login', {workspaceId: workspaceId.trim(), key: key.trim()});
-      if (alive.current) { setDirty(false); setRetry(undefined); apply(result); }
+      if (alive.current) { setDraftState(undefined); setRetry(undefined); apply(result); }
     });
   }
   function logout() {
+    if (editorWorkspace && (hasNewDraft || editorWorkspace.documents.some(item => hasDraft(item.id, item.currentRevision)))
+      && !window.confirm(c.localDraft.logout)) return;
     void act(async () => {
       await deskRequest(api + '/logout', {});
+      const cleared = !editorWorkspace || discardWorkspaceDeskDrafts(editorWorkspace.id);
       if (alive.current) {
-        setSession(undefined); setSelected(''); setStatus({message: c.loggedOut});
+        setSession(undefined); setSelected(''); setDraftState(undefined);
+        setStatus(cleared ? {message: c.loggedOut} : {message: c.localDraft.couldNotClear, error: true});
       }
     });
   }
@@ -278,14 +296,11 @@ export default function ContentDeskPage() {
       const head = next.workspace.documents.find(item => item.id === current?.id);
       const sessionChanged = next.workspace.id !== session?.workspace.id || next.role !== session?.role;
       const replacesDraft = sessionChanged || head?.currentRevision !== current?.currentRevision;
-      if (dirty && replacesDraft && !window.confirm(c.refreshDiscard)) {
+      if (dirty && replacesDraft && !window.confirm(phase === 'stored' ? c.refreshKeep : c.refreshDiscard)) {
         setStatus(previousStatus);
         return;
       }
-      if (replacesDraft) {
-        forgetDeskDraft(draftKey);
-        setDirty(false);
-      }
+      if (replacesDraft) setDraftState(undefined);
       if (sessionChanged) setSelected(next.workspace.documents[0]?.id ?? '');
       apply(next);
     });
@@ -303,11 +318,17 @@ export default function ContentDeskPage() {
           throw error;
         });
       inTabMutations.delete(key);
-      if (command.type === 'edit' || command.type === 'create_document') forgetDeskDraft(draftKey);
+      if (command.type === 'edit' || command.type === 'create_document') {
+        const savedScope = scopeFor(command.type === 'edit' ? command.documentId : 'new', command.type === 'edit' ? command.revision : 0);
+        if (savedScope && savedScope.workspaceId === id) {
+          const local = readDeskDraft(savedScope);
+          if (local.kind === 'matching') discardDeskDraft(savedScope);
+        }
+      }
       if (!alive.current) return;
       setRetry(undefined);
       apply(result);
-      if (command.type === 'edit' || command.type === 'create_document') setDirty(false);
+      if (command.type === 'edit' || command.type === 'create_document') setDraftState(undefined);
       if (command.type === 'create_document') {
         const added = result.workspace.documents.find(item => deskHead(item)?.content.slug === command.content.slug);
         if (added) setSelected(added.id);
@@ -384,24 +405,28 @@ export default function ContentDeskPage() {
           <button type="button" disabled={locked || dirty} onClick={logout}>{c.logout}</button>
         </div>
       </div>
-      {dirty && <p className="cd-note">{c.unsaved}</p>}
+      {phase === 'stored' && <p className="cd-note" aria-live="polite">{c.localDraft.active}</p>}
       <div className="cd-workspace" key={workspace.id}>
         <aside className="cd-panel cd-page-list"><h2>{c.pages}</h2>
           <ul>{workspace.documents.map(item => <li key={item.id}>
-            <button type="button" aria-pressed={selected === item.id} disabled={locked || dirty}
-              onClick={() => {setSelected(item.id); setDirty(false);}}>
+            <button type="button" aria-pressed={selected === item.id} disabled={locked || phase === 'unprotected'}
+              onClick={() => setSelected(item.id)}>
               <span>{deskHead(item)?.content.translations[locale].title}</span>
               <small>{deskHead(item)?.content.slug} · {c.states[item.status]}</small>
+              {hasDraft(item.id, item.currentRevision) && <small className="cd-draft-badge">{c.localDraft.badge}</small>}
             </button>
           </li>)}</ul>
-          {session.role === 'editor' && <button type="button" disabled={commandLocked || dirty || workspace.documents.length >= limits.documents}
-            onClick={() => setSelected('new')}>{c.newPage}</button>}
+          {session.role === 'editor' && <button type="button" disabled={commandLocked || phase === 'unprotected' ||
+              (workspace.documents.length >= limits.documents && !hasNewDraft)}
+            onClick={() => setSelected('new')}>{c.newPage}{hasNewDraft && <small className="cd-draft-badge">{c.localDraft.badge}</small>}</button>}
         </aside>
         <div className="cd-main-panel">
-          {selected === 'new' && session.role === 'editor' ?
+          {selected === 'new' && scope ?
             <section className="cd-panel"><h2>{c.newPage}</h2>
-              <ContentDeskEditor key={draftKey} draftKey={draftKey} c={c} initial={emptyDeskPage()} locale={locale}
-                locked={commandLocked} documents={workspace.documents} media={workspace.media} onDirty={setDirty}
+              {workspace.documents.length >= limits.documents && <p>{c.localDraft.pageLimit}</p>}
+              <ContentDeskEditor key={draftKey} draftKey={draftKey} scope={scope} c={c} initial={emptyDeskPage()} locale={locale}
+                locked={commandLocked} canSave={workspace.documents.length < limits.documents}
+                documents={workspace.documents} media={workspace.media} onDraftState={setDraftState}
                 onSave={content => void submit({type: 'create_document', content})}/>
             </section> : current && revision && <section className="cd-panel">
               <header className="cd-document-head"><div><p className="cd-state">{c.states[current.status]}</p>
@@ -415,10 +440,12 @@ export default function ContentDeskPage() {
               <ContentDeskComparison key={current.id} c={c} locale={locale} workspace={workspace} revision={revision} publication={publication}/>
               {current.reviewNote && <div className="cd-note"><strong>{c.reviewNote}</strong><p>{current.reviewNote}</p></div>}
               <WorkflowActions key={current.id + '/' + current.currentRevision + '/' + current.status}
-                c={c} current={current} role={session.role} locked={commandLocked || dirty} onCommand={command => void submit(command)}/>
-              {session.role === 'editor' && <ContentDeskEditor key={draftKey} draftKey={draftKey}
+                c={c} current={current} role={session.role}
+                locked={commandLocked || phase !== 'clean' || hasDraft(current.id, revision.revision)}
+                onCommand={command => void submit(command)}/>
+              {scope && <ContentDeskEditor key={draftKey} draftKey={draftKey} scope={scope}
                 c={c} initial={revision.content} locale={locale} documentId={current.id} locked={commandLocked}
-                documents={workspace.documents} media={workspace.media} onDirty={setDirty}
+                documents={workspace.documents} media={workspace.media} onDraftState={setDraftState}
                 onSave={content => void submit({type: 'edit', documentId: current.id, revision: revision.revision, content})}/>}
             </section>}
           <MediaLibrary c={c} session={session} locked={commandLocked} onUpload={upload}/>

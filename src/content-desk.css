@@ -109,3 +109,14 @@
 @media (max-width: 500px) {
   .cd-fields--navigation,.cd-compare-columns { grid-template-columns: minmax(0,1fr); }
 }
+.cd-local-draft {
+  background: var(--cd-input);
+  border: 1px solid var(--cd-rule);
+  border-inline-start: 3px solid var(--cd-accent);
+  padding: .8rem;
+  margin-block-end: .85rem;
+}
+.cd-local-draft > label { margin-block-end: .65rem; }
+.cd-local-draft textarea { font: .9rem/1.45 ui-monospace,monospace; }
+.cd-page-list .cd-draft-badge { color: var(--cd-accent); font-weight: 650; }
+.cd-page-list > button { gap: .35rem; flex-wrap: wrap; }

@@ -4,9 +4,9 @@ import {
   type ContentDeskDocument, type ContentDeskLocale, type ContentDeskMedia,
 } from './content-desk-contract';
 import type { DeskCopy } from './content-desk-copy';
+import { deskDraftExpiry, discardDeskDraft, readDeskDraft, writeDeskDraft, type DeskDraftScope } from './content-desk-drafts';
 
-const drafts = new Map<string, ContentDeskContent>();
-export function forgetDeskDraft(key: string) { drafts.delete(key); }
+export type DeskEditorDraftState = {key: string; phase: 'clean' | 'pending' | 'stored' | 'unprotected'};
 
 export function deskHead(document: ContentDeskDocument, revision = document.currentRevision) {
   return document.revisions.find(item => item.revision === revision);
@@ -29,22 +29,69 @@ function freshBlock(type: ContentDeskBlock['type']): ContentDeskBlock {
 type Props = {
   c: DeskCopy; initial: ContentDeskContent; locale: ContentDeskLocale; locked: boolean;
   documentId?: string; documents: ContentDeskDocument[]; media: ContentDeskMedia[];
-  draftKey: string; onDirty: (dirty: boolean) => void; onSave: (content: ContentDeskContent) => void;
+  draftKey: string; scope: DeskDraftScope; onDraftState: (state: DeskEditorDraftState) => void;
+  canSave?: boolean; onSave: (content: ContentDeskContent) => void;
 };
 
-export function ContentDeskEditor({c, initial, locale, locked, documentId, documents, media, draftKey, onDirty, onSave}: Props) {
+export function ContentDeskEditor({
+  c, initial, locale, locked, documentId, documents, media, draftKey, scope, onDraftState, canSave = true, onSave,
+}: Props) {
   const [language, setLanguage] = useState(locale);
-  const [value, setValue] = useState(() => drafts.get(draftKey) ?? initial);
+  const [value, setValue] = useState(initial);
   const [type, setType] = useState<ContentDeskBlock['type']>('paragraph');
   const [incompleteForm, setIncompleteForm] = useState(false);
+  const [recovery, setRecovery] = useState(() => readDeskDraft(scope));
+  const [storageIssue, setStorageIssue] = useState(false);
+  const [copyVisible, setCopyVisible] = useState(false);
   const current = value.translations[language];
+  const pending = recovery.kind === 'matching' || recovery.kind === 'stale' ? recovery.draft : undefined;
   const dirty = JSON.stringify(value) !== JSON.stringify(initial);
-  useEffect(() => onDirty(dirty), [dirty, onDirty]);
+  const phase = pending ? 'pending' : dirty ? storageIssue ? 'unprotected' : 'stored' : 'clean';
+  const formLocked = locked || Boolean(pending);
+  useEffect(() => onDraftState({key: draftKey, phase}), [draftKey, phase, onDraftState]);
+
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setTimeout(
+      () => setRecovery(readDeskDraft(scope)), Math.max(0, deskDraftExpiry(pending) - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [scope, pending]);
+
   function update(next: ContentDeskContent) {
     setValue(next);
     setIncompleteForm(false);
-    if (JSON.stringify(next) === JSON.stringify(initial)) forgetDeskDraft(draftKey);
-    else drafts.set(draftKey, next);
+    const reset = JSON.stringify(next) === JSON.stringify(initial);
+    const stored = reset ? discardDeskDraft(scope) : writeDeskDraft(scope, next) === 'storage';
+    setStorageIssue(!stored);
+    setRecovery(reset && !stored ? readDeskDraft(scope) : {kind: 'empty'});
+  }
+  function focusFields() {
+    requestAnimationFrame(() => document.getElementById('desk-content-fields')?.focus());
+  }
+  function resolveDraft(restore: boolean) {
+    if (restore) {
+      const currentCopy = readDeskDraft(scope);
+      if (currentCopy.kind !== 'matching') {
+        setRecovery(currentCopy);
+        return;
+      }
+      setValue(currentCopy.draft.content);
+      setStorageIssue(currentCopy.location === 'memory');
+    } else if (!discardDeskDraft(scope)) {
+      setRecovery(readDeskDraft(scope));
+      setStorageIssue(true);
+      return;
+    } else {
+      setStorageIssue(false);
+    }
+    setRecovery({kind: 'empty'});
+    focusFields();
+  }
+  function toggleCopy() {
+    const currentCopy = readDeskDraft(scope);
+    setRecovery(currentCopy);
+    setCopyVisible(currentCopy.kind === 'stale' && !copyVisible);
   }
   function translate(next: typeof current) {
     update({...value, translations: {...value.translations, [language]: next}});
@@ -59,6 +106,7 @@ export function ContentDeskEditor({c, initial, locale, locked, documentId, docum
   }
   function submit(event: FormEvent) {
     event.preventDefault();
+    if (formLocked || !canSave || !dirty) return;
     const incomplete = (['pl', 'en'] as const).find(lang => {
       const {title, summary, blocks} = value.translations[lang];
       return !title.trim() || !summary.trim() || blocks.some(item => {
@@ -70,13 +118,34 @@ export function ContentDeskEditor({c, initial, locale, locked, documentId, docum
     if (incomplete) {
       setIncompleteForm(true);
       setLanguage(incomplete);
-      requestAnimationFrame(() => document.getElementById('desk-content-fields')?.focus());
+      focusFields();
       return;
     }
     onSave(value);
   }
   return <form className="cd-editor" onSubmit={submit}>
-    <fieldset disabled={locked}>
+    {pending && <section className="cd-local-draft" aria-labelledby="desk-local-draft-title">
+      <h3 id="desk-local-draft-title">{recovery.kind === 'stale' ? c.localDraft.stale : c.localDraft.available}</h3>
+      <p>{recovery.kind === 'stale' ? c.localDraft.newer : c.localDraft.availableDetail}</p>
+      {(recovery.kind === 'matching' || recovery.kind === 'stale') && recovery.location === 'memory' &&
+        <p className="cd-form-error">{c.localDraft.memory}</p>}
+      {recovery.kind === 'stale' && copyVisible &&
+        <label>{c.localDraft.content}<textarea readOnly rows={8} spellCheck={false}
+          value={JSON.stringify(pending.content, null, 2)}/></label>
+      }
+      <div className="cd-actions">
+        {recovery.kind === 'matching' &&
+          <button type="button" className="cd-primary" disabled={locked} onClick={() => resolveDraft(true)}>{c.localDraft.restore}</button>}
+        {recovery.kind === 'stale' &&
+          <button type="button" aria-expanded={copyVisible} onClick={toggleCopy}>{c.localDraft.view}</button>}
+        <button type="button" disabled={locked} onClick={() => resolveDraft(false)}>{c.localDraft.discard}</button>
+      </div>
+    </section>}
+    {recovery.kind === 'invalid' && <p className="cd-form-error">{c.localDraft.invalid}</p>}
+    {storageIssue && <p className="cd-form-error" aria-live="polite">
+      {dirty ? c.localDraft.unprotected : c.localDraft.couldNotClear}
+    </p>}
+    <fieldset disabled={formLocked}>
       <legend>{c.pages}</legend>
       <div className="cd-fields cd-fields--navigation">
         <label>{c.slug}<input required maxLength={limits.slugCharacters} pattern="[a-z0-9]+(?:-[a-z0-9]+)*"
@@ -90,7 +159,7 @@ export function ContentDeskEditor({c, initial, locale, locked, documentId, docum
           onChange={event => update({...value, order: Number(event.target.value)})}/></label>
       </div>
     </fieldset>
-    <fieldset disabled={locked} id="desk-content-fields" tabIndex={-1}>
+    <fieldset disabled={formLocked} id="desk-content-fields" tabIndex={-1}>
       <legend>{c.contentLanguage}</legend>
       <label className="cd-language"><select aria-label={c.contentLanguage} value={language}
         onChange={event => setLanguage(event.target.value === 'pl' ? 'pl' : 'en')}>
@@ -151,8 +220,8 @@ export function ContentDeskEditor({c, initial, locale, locked, documentId, docum
     </fieldset>
     {incompleteForm && <p className="cd-form-error" role="alert">{c.completeLanguages}</p>}
     <div className="cd-actions">
-      <button className="cd-primary" type="submit" disabled={locked || !dirty}>{c.save}</button>
-      <button type="button" disabled={locked || !dirty} onClick={() => update(initial)}>{c.discard}</button>
+      <button className="cd-primary" type="submit" disabled={formLocked || !canSave || !dirty}>{c.save}</button>
+      <button type="button" disabled={formLocked || !dirty} onClick={() => update(initial)}>{c.discard}</button>
     </div>
   </form>;
 }

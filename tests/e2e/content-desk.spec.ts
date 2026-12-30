@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { CONTENT_DESK_API as api, contentDeskMediaPath, contentDeskPublicPath, contentDeskWorkspacePath,
-  type ContentDeskRole, type ContentDeskSession } from '../../src/content-desk-contract';
+  type ContentDeskCreated, type ContentDeskRole, type ContentDeskSession } from '../../src/content-desk-contract';
 
 // Credentials are synthetic and short lived, but are still access keys.
 test.use({trace: 'off', screenshot: 'off', video: 'off'});
@@ -240,6 +240,17 @@ test('stale form stays editable after latest-state recovery and lost acknowledgm
   second.once('dialog', dialog => dialog.accept());
   await refresh(second);
   await expect(title(second)).toHaveValue('First committed draft');
+  await expect(second.getByRole('heading', {name: 'The saved revision changed'})).toBeVisible();
+  await expect(second.getByRole('button', {name: 'Restore local draft'})).toHaveCount(0);
+  await expect(second.getByRole('button', {name: 'Save draft'})).toBeDisabled();
+  await expect(second.getByRole('button', {name: 'Submit for review'})).toBeDisabled();
+  await second.getByText('View text to copy', {exact: true}).click();
+  await expect(second.getByLabel('Local draft in both languages')).toHaveValue(/Unsaved competing draft/);
+  await expect(second.getByLabel('Local draft in both languages')).toHaveAttribute('readonly', '');
+  const afterConflict = await (await second.request.get(api + '/session')).json() as ContentDeskSession;
+  expect(afterConflict.workspace.audit.filter(event => event.action === 'edit')).toHaveLength(1);
+  await second.getByRole('button', {name: 'Discard local draft', exact: true}).click();
+  await expect(title(second)).toHaveValue('First committed draft');
   const operations: unknown[] = [];
   await second.route('**/lab-api/content-desk/workspaces/*/commands', async route => {
     operations.push(route.request().postDataJSON());
@@ -259,6 +270,166 @@ test('stale form stays editable after latest-state recovery and lost acknowledgm
   expect(canonical.workspace.audit.filter(event => event.action === 'edit')).toHaveLength(2);
   await first.context().close();
   await second.context().close();
+});
+
+test('a same-tab reload offers an unsaved bilingual draft without saving it', async ({page, browser, baseURL}, testInfo) => {
+  test.setTimeout(60_000);
+  const {id, keys} = await newWorkspace(page);
+  const editor = await rolePage(browser, baseURL!, id, keys.editor, 'editor');
+  try {
+    const errors: string[] = [];
+    editor.on('pageerror', error => errors.push(error.name));
+    const title = editor.getByLabel('Title', {exact: true});
+    const savedTitle = await title.inputValue();
+    await title.fill('Synthetic English recovery title');
+    await editor.getByLabel('Page content language').selectOption('pl');
+    await title.fill('Syntetyczny polski szkic do odzyskania');
+    const before = await (await editor.request.get(api + '/session')).json() as ContentDeskSession;
+    editor.once('dialog', dialog => dialog.accept());
+    await editor.reload();
+    const recovery = editor.getByRole('button', {name: 'Restore local draft', exact: true});
+    await expect(recovery).toBeVisible();
+    await expect(title).toHaveValue(savedTitle);
+    await expect(title).toBeDisabled();
+    await expect(editor.getByRole('button', {name: 'Submit for review', exact: true})).toBeDisabled();
+    async function capture(locale: 'en' | 'pl', heading: string) {
+      const card = editor.getByRole('region', {name: heading});
+      for (const width of [320, 390, 1440]) {
+        await editor.setViewportSize({width, height: 900});
+        expect(await editor.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+        await card.evaluate(element => element.scrollIntoView({block: 'center', behavior: 'instant'}));
+        await expect.poll(() => card.getByRole('heading', {name: heading}).evaluate(element => {
+          const box = element.getBoundingClientRect();
+          return element.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+        })).toBe(true);
+        await card.screenshot({path: testInfo.outputPath(`recovery-${locale}-${width}.png`)});
+      }
+    }
+    await capture('en', 'Unsaved draft in this tab');
+    await editor.goto('/content-desk');
+    await expect(editor.getByRole('button', {name: 'Przywróć lokalny szkic'})).toBeVisible();
+    await capture('pl', 'Niezapisany szkic w tej karcie');
+    await editor.goto('/en/content-desk');
+    await expect(recovery).toBeVisible();
+    await recovery.focus();
+    await editor.keyboard.press('Enter');
+    await expect(title).toHaveValue('Synthetic English recovery title');
+    await editor.getByLabel('Page content language').selectOption('pl');
+    await expect(title).toHaveValue('Syntetyczny polski szkic do odzyskania');
+    const after = await (await editor.request.get(api + '/session')).json() as ContentDeskSession;
+    expect(after.workspace).toEqual(before.workspace);
+    expect(errors).toEqual([]);
+
+    await editor.getByLabel('Page content language').selectOption('en');
+    await clickSaved(editor, 'Save draft');
+    await editor.reload();
+    await expect(title).toHaveValue('Synthetic English recovery title');
+    await expect(recovery).toHaveCount(0);
+    expect(await (await page.request.get(contentDeskPublicPath(id, 'en', 'safe-csv-import'))).text())
+      .not.toContain('Synthetic English recovery title');
+
+    await title.fill('Synthetic draft past expiry');
+    editor.once('dialog', dialog => dialog.accept());
+    await editor.reload();
+    await expect(recovery).toBeVisible();
+    await editor.evaluate(expiry => { Date.now = () => Date.parse(expiry); }, after.workspace.expiresAt);
+    await recovery.click();
+    await expect(recovery).toHaveCount(0);
+    await expect(title).toHaveValue('Synthetic English recovery title');
+    await expect(editor.getByText('This local copy is invalid or expired. You can edit the saved revision.')).toBeVisible();
+  } finally { await editor.context().close(); }
+});
+
+test('local copies stay with their page, including a partially entered new page', async ({page, browser, baseURL}) => {
+  const {id, keys} = await newWorkspace(page);
+  const editor = await rolePage(browser, baseURL!, id, keys.editor, 'editor');
+  try {
+    const title = editor.getByLabel('Title', {exact: true});
+    const existing = editor.getByRole('button', {name: /safe-csv-import/});
+    const draft = editor.getByRole('button', {name: 'Restore local draft', exact: true});
+    await title.fill('Unsaved edit scoped to the existing page');
+    await editor.getByRole('button', {name: 'New page', exact: true}).click();
+    await expect(title).toHaveValue('');
+    await title.fill('Incomplete new page');
+    await existing.click();
+    await expect(draft).toBeVisible();
+    await draft.click();
+    await expect(title).toHaveValue('Unsaved edit scoped to the existing page');
+    await editor.getByRole('button', {name: 'Discard unsaved changes'}).click();
+
+    await editor.reload();
+    await expect(draft).toHaveCount(0);
+    await editor.getByRole('button', {name: /New page.*Local draft/}).click();
+    await draft.click();
+    await expect(title).toHaveValue('Incomplete new page');
+    await expect(editor.getByLabel('Page slug')).toHaveValue('');
+    const secondTab = await editor.context().newPage();
+    await secondTab.goto('/en/content-desk');
+    await expect(secondTab.getByTestId('desk-role')).toHaveText('Editor');
+    await secondTab.getByRole('button', {name: 'New page', exact: true}).click();
+    await expect(secondTab.getByLabel('Title', {exact: true})).toHaveValue('');
+    await expect(secondTab.getByRole('button', {name: 'Restore local draft'})).toHaveCount(0);
+  } finally { await editor.context().close(); }
+});
+
+test('storage denial keeps the latest eligible form through SPA history and permits server save', async ({page, browser, baseURL}) => {
+  const {id, keys} = await newWorkspace(page);
+  const editor = await rolePage(browser, baseURL!, id, keys.editor, 'editor');
+  try {
+    await editor.locator('.cd-case-link a').click();
+    await editor.getByRole('link', {name: 'Try Content Desk'}).click();
+    const title = editor.getByLabel('Title', {exact: true});
+    await title.fill('Older copy before browser storage denial');
+    await editor.evaluate(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function(key, value) {
+        if (key.startsWith('content-desk:draft:')) throw new DOMException('Test quota reached', 'QuotaExceededError');
+        setItem.call(this, key, value);
+      };
+    });
+    await title.fill('Unsaved during browser storage denial');
+    await expect(editor.getByText(/This browser could not keep a copy through reload/)).toBeVisible();
+    await expect(editor.getByRole('button', {name: 'New page', exact: true})).toBeDisabled();
+    let warned = false;
+    editor.once('dialog', async dialog => { warned = true; await dialog.dismiss(); });
+    await editor.locator('.cd-case-link a').click();
+    expect(warned).toBe(true);
+    await expect(title).toHaveValue('Unsaved during browser storage denial');
+    await editor.goBack();
+    await expect(editor).toHaveURL(/\/en\/projects\/content-desk$/);
+    await editor.goForward();
+    await expect(editor).toHaveURL(/\/en\/content-desk$/);
+    await expect(editor.getByText('This copy is held in the open site. Save it before reloading or closing the tab.')).toBeVisible();
+    await editor.getByRole('button', {name: 'Restore local draft', exact: true}).click();
+    await expect(title).toHaveValue('Unsaved during browser storage denial');
+    await clickSaved(editor, 'Save draft');
+    await editor.reload();
+    await expect(title).toHaveValue('Unsaved during browser storage denial');
+    await expect(editor.getByRole('button', {name: 'Restore local draft'})).toHaveCount(0);
+  } finally { await editor.context().close(); }
+});
+
+test('the editor declines tab copies while a link authority may contain credentials', async ({page, browser, baseURL}) => {
+  const {id, keys} = await newWorkspace(page);
+  const editor = await rolePage(browser, baseURL!, id, keys.editor, 'editor');
+  try {
+    await editor.getByLabel('Block type').selectOption('link');
+    await editor.getByRole('button', {name: 'Add block', exact: true}).click();
+    const url = editor.getByLabel('Link URL', {exact: true});
+    await url.pressSequentially('https://demo:synthetic-marker');
+    await expect(editor.getByText(/This browser could not keep a copy through reload/)).toBeVisible();
+    async function markerWasStored() {
+      return editor.evaluate(() => Object.entries(sessionStorage).some(([key, value]) =>
+        key.startsWith('content-desk:draft:') && value.includes('synthetic-marker')));
+    }
+    expect(await markerWasStored()).toBe(false);
+    await url.pressSequentially('@example.invalid');
+    expect(await markerWasStored()).toBe(false);
+    await url.fill('https://example.invalid/synthetic-guide');
+    await expect(editor.getByText(/Unsaved changes are held in this tab/)).toBeVisible();
+    expect(await editor.evaluate(() => Object.entries(sessionStorage).some(([key, value]) =>
+      key.startsWith('content-desk:draft:') && value.includes('https://example.invalid/synthetic-guide')))).toBe(true);
+  } finally { await editor.context().close(); }
 });
 
 test('a dirty editor can cancel local site navigation and a refresh that changes its role', async ({page, browser, baseURL}) => {
@@ -284,6 +455,7 @@ test('a dirty editor can cancel local site navigation and a refresh that changes
   await editor.goForward();
   await expect(editor).toHaveURL(/\/en\/content-desk$/);
   expect(confirms).toBe(2);
+  await editor.getByRole('button', {name: 'Restore local draft', exact: true}).click();
   await expect(title).toHaveValue('Keep this synthetic unsaved edit');
 
   const twin = await editor.context().newPage();
@@ -300,7 +472,33 @@ test('a dirty editor can cancel local site navigation and a refresh that changes
   await refresh(editor);
   await expect(editor.getByTestId('desk-role')).toHaveText('Publisher');
   await expect(title).toHaveCount(0);
+  await expect(editor.getByText('Local draft', {exact: true})).toHaveCount(0);
+  await expect(editor.getByText('Keep this synthetic unsaved edit', {exact: true})).toHaveCount(0);
   await expect(editor.getByRole('button', {name: 'Log out'})).toBeEnabled();
+
+  const foreignResponse = await page.request.post(api + '/workspaces', {headers: {origin: baseURL!}, data: {}});
+  expect(foreignResponse.ok()).toBe(true);
+  const foreign = await foreignResponse.json() as ContentDeskCreated;
+  async function changeSession(workspaceId: string, key: string) {
+    const response = await twin.request.post(api + '/login', {headers: {origin: baseURL!}, data: {workspaceId, key}});
+    expect(response.ok()).toBe(true);
+    await refresh(editor);
+  }
+  await changeSession(foreign.workspace.id, foreign.credentials.editor);
+  await expect(editor.getByTestId('desk-role')).toHaveText('Editor');
+  await expect(title).toBeEnabled();
+  await expect(title).not.toHaveValue('Keep this synthetic unsaved edit');
+  await expect(editor.getByRole('button', {name: 'Restore local draft'})).toHaveCount(0);
+  await changeSession(id, keys.editor);
+  await expect(editor.getByRole('button', {name: 'Restore local draft'})).toBeVisible();
+  editor.once('dialog', dialog => dialog.accept());
+  await editor.getByRole('button', {name: 'Log out', exact: true}).click();
+  await expect(editor.getByRole('button', {name: 'Log in', exact: true})).toBeVisible();
+  const login = await twin.request.post(api + '/login', {headers: {origin: baseURL!}, data: {workspaceId: id, key: keys.editor}});
+  expect(login.ok()).toBe(true);
+  await editor.reload();
+  await expect(title).toBeEnabled();
+  await expect(editor.getByRole('button', {name: 'Restore local draft'})).toHaveCount(0);
   await editor.context().close();
 });
 
